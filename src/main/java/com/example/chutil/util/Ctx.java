@@ -1,6 +1,7 @@
 package com.example.chutil.util;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -14,7 +15,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 public class Ctx implements Context {
-    private final Ctx parent;
+    private final Context parent;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicReference<Throwable> cancelCause = new AtomicReference<>();
     private final long deadline;
@@ -42,7 +43,7 @@ public class Ctx implements Context {
     // 根上下文
     public static final Ctx BACKGROUND = new Ctx(null, 0, false);
 
-    private Ctx(Ctx parent, long deadline, boolean hasDeadline) {
+    private Ctx(Context parent, long deadline, boolean hasDeadline) {
         this.parent = parent;
         this.deadline = deadline;
         this.hasDeadline = hasDeadline;
@@ -56,6 +57,12 @@ public class Ctx implements Context {
                 }
             });
         }
+    }
+
+    private void scheduleDeadline(long deadline, Throwable cause) {
+        long now = System.currentTimeMillis();
+        long delay = deadline <= now ? 0 : deadline - now;
+        timeoutFuture = scheduler.schedule(() -> cancel(cause), delay, TimeUnit.MILLISECONDS);
     }
 
     // ============= Go 风格 API =============
@@ -104,33 +111,51 @@ public class Ctx implements Context {
 
     // 创建可取消的子上下文
     public static Ctx withCancel(Context parent) {
-        return new Ctx((Ctx) parent, 0, false);
+        return new Ctx(requireParent(parent), 0, false);
     }
 
     // 创建带超时的子上下文
     public static Ctx withTimeout(Context parent, Duration timeout) {
-        long deadline = System.currentTimeMillis() + timeout.toMillis();
-        Ctx ctx = new Ctx((Ctx) parent, deadline, true);
-
-        // 设置超时自动取消
-        ctx.timeoutFuture = ctx.scheduler.schedule(() -> {
-            ctx.cancel(new DeadlineExceededException("Context timeout after " + timeout));
-        }, timeout.toMillis(), TimeUnit.MILLISECONDS);
-
+        Objects.requireNonNull(timeout, "timeout");
+        long now = System.currentTimeMillis();
+        long requestedDeadline = saturatingAdd(now, timeout.toMillis());
+        long deadline = effectiveDeadline(requireParent(parent), requestedDeadline);
+        Ctx ctx = new Ctx(parent, deadline, true);
+        ctx.scheduleDeadline(deadline,
+                new DeadlineExceededException("Context timeout after " + timeout));
         return ctx;
     }
 
     // 创建带截止时间的子上下文
     public static Ctx withDeadline(Context parent, long deadline) {
+        Context checkedParent = requireParent(parent);
         long now = System.currentTimeMillis();
-        if (deadline <= now) {
-            Ctx ctx = new Ctx((Ctx) parent, deadline, true);
+        long effectiveDeadline = effectiveDeadline(checkedParent, deadline);
+        Ctx ctx = new Ctx(checkedParent, effectiveDeadline, true);
+        if (effectiveDeadline <= now) {
             ctx.cancel(new DeadlineExceededException("Context deadline exceeded"));
-            return ctx;
+        } else {
+            ctx.scheduleDeadline(effectiveDeadline,
+                    new DeadlineExceededException("Context deadline exceeded"));
         }
+        return ctx;
+    }
 
-        Duration timeout = Duration.ofMillis(deadline - now);
-        return withTimeout(parent, timeout);
+    private static Context requireParent(Context parent) {
+        return Objects.requireNonNull(parent, "parent");
+    }
+
+    private static long effectiveDeadline(Context parent, long requestedDeadline) {
+        if (parent instanceof Ctx ctx && ctx.hasDeadline) {
+            return Math.min(ctx.deadline, requestedDeadline);
+        }
+        return requestedDeadline;
+    }
+
+    private static long saturatingAdd(long left, long right) {
+        if (right > 0 && left > Long.MAX_VALUE - right) return Long.MAX_VALUE;
+        if (right < 0 && left < Long.MIN_VALUE - right) return Long.MIN_VALUE;
+        return left + right;
     }
 
     // ============= WithValue =============
@@ -181,7 +206,7 @@ public class Ctx implements Context {
         if (type.isInstance(v)) {
             return (V) v;
         }
-        throw new ClassCastException("Value for key " + key + " is not of type " + type);
+        throw new ClassCastException("key " + key + " 对应的值不是类型 " + type);
     }
 
     // ============= 类型 key 的便捷重载 =============
@@ -220,44 +245,57 @@ public class Ctx implements Context {
 
     @Override
     public void addListener(Runnable listener) {
-        if (isCancelled()) {
-            listener.run();
-            return;
+        Objects.requireNonNull(listener, "listener");
+        boolean runNow;
+        lock.lock();
+        try {
+            runNow = cancelled.get();
+            if (!runNow) {
+                listeners.add(listener);
+            }
+        } finally {
+            lock.unlock();
         }
-        listeners.add(listener);
+        if (runNow) {
+            listener.run();
+        }
     }
 
     // 取消上下文
     public void cancel(Throwable cause) {
-        if (cancelled.compareAndSet(false, true)) {
+        List<Runnable> listenersToNotify;
+        lock.lock();
+        try {
+            if (cancelled.get()) {
+                return;
+            }
             // 默认使用 CanceledException（仿 Go 的 context.Canceled）
             if (cause == null) {
                 cause = new CanceledException();
             }
             cancelCause.set(cause);
+            cancelled.set(true);
 
             // 取消超时任务
             if (timeoutFuture != null) {
                 timeoutFuture.cancel(false);
             }
 
-            // 关闭 done channel（仿 Go 的 close(ctx.Done())）
-            done.close();
+            listenersToNotify = new ArrayList<>(listeners);
+            listeners.clear();
+            cancelCondition.signalAll();
+        } finally {
+            lock.unlock();
+        }
 
-            // 通知所有监听器
-            for (Runnable listener : listeners) {
-                try {
-                    listener.run();
-                } catch (Exception ignored) {}
-            }
+        // 关闭 done channel（仿 Go 的 close(ctx.Done())）
+        done.close();
 
-            // 唤醒等待的线程
-            lock.lock();
+        // 通知所有监听器
+        for (Runnable listener : listenersToNotify) {
             try {
-                cancelCondition.signalAll();
-            } finally {
-                lock.unlock();
-            }
+                listener.run();
+            } catch (Exception ignored) {}
         }
     }
 

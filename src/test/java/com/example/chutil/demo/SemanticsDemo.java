@@ -37,25 +37,25 @@ public class SemanticsDemo {
 
         System.out.println();
         if (failures == 0) {
-            System.out.println("PASS ✓  SemanticsDemo 全部场景通过");
+            System.out.println("全部通过 ✓  SemanticsDemo 所有场景均已验证");
         } else {
-            System.out.println("FAIL ✗  " + failures + " 个场景未通过");
+            System.out.println("验证失败 ✗  " + failures + " 个场景未通过");
             System.exit(1);
         }
     }
 
     static void check(boolean cond, String msg) {
         if (cond) {
-            System.out.println("  OK:   " + msg);
+            System.out.println("  通过：" + msg);
         } else {
             failures++;
-            System.out.println("  FAIL: " + msg);
+            System.out.println("  失败：" + msg);
         }
     }
 
     // -------- 用例 1：buffered channel FIFO（Go 语义）--------
     static void bufferedFifo() throws Exception {
-        System.out.println("=== 用例 1: buffered channel FIFO ===");
+        System.out.println("=== 用例 1：带缓冲 channel FIFO ===");
         Channel<Integer> ch = new Channel<>(2);
         AtomicBoolean producerDone = new AtomicBoolean(false);
         Thread producer = new Thread(() -> {
@@ -82,7 +82,7 @@ public class SemanticsDemo {
         }
         producer.join(2000);
         check(!producer.isAlive(), "producer 5 个值全部送出并 close");
-        System.out.println("  consumed = " + got);
+        System.out.println("  消费结果 = " + got);
         check(got.equals(List.of(1, 2, 3, 4, 5)),
                 "阻塞 sender 存在时仍按 FIFO 消费（而非 sender 优先的 3,1,2…）");
         System.out.println();
@@ -97,7 +97,7 @@ public class SemanticsDemo {
 
         List<Integer> all = new ArrayList<>();
         boolean completed = ch.forEach(v -> { all.add(v); return true; });
-        System.out.println("  自然结束: completed=" + completed + ", consumed=" + all);
+        System.out.println("  自然结束：completed=" + completed + "，消费结果=" + all);
         check(completed, "消费到 close 自然结束返回 true");
         check(all.equals(List.of(1, 2, 3, 4, 5)), "全部 5 个值被消费");
 
@@ -107,7 +107,7 @@ public class SemanticsDemo {
 
         List<Integer> early = new ArrayList<>();
         boolean stopped = ch2.forEach(v -> { early.add(v); return v < 3; });
-        System.out.println("  提前终止: completed=" + stopped + ", consumed=" + early);
+        System.out.println("  提前终止：completed=" + stopped + "，消费结果=" + early);
         check(!stopped, "谓词返回 false 提前终止返回 false");
         check(early.equals(List.of(1, 2, 3)),
                 "提前终止：消费到谓词返回 false 的值（1,2,3）为止");
@@ -116,7 +116,7 @@ public class SemanticsDemo {
 
     // -------- 用例 3：send on closed channel --------
     static void sendOnClosed() throws Exception {
-        System.out.println("=== 用例 3: send on closed channel ===");
+        System.out.println("=== 用例 3：向已关闭 channel 发送 ===");
         Channel<Integer> ch = new Channel<>(1);
         ch.send(1); // 填满 buffer
 
@@ -155,7 +155,7 @@ public class SemanticsDemo {
 
     // -------- 用例 4：trySend / tryReceive 唤醒 select --------
     static void tryOpsWakeSelect() throws Exception {
-        System.out.println("=== 用例 4: trySend / tryReceive 唤醒 select ===");
+        System.out.println("=== 用例 4：trySend / tryReceive 唤醒 select ===");
         // trySend 交付给 select 预注册的 receive waiter
         Channel<String> ch1 = new Channel<>();
         Thread sender = new Thread(() -> {
@@ -167,8 +167,8 @@ public class SemanticsDemo {
         sender.start();
         SelectResult<Object> r1 = Select.select(SelectCase.receive(ch1));
         sender.join();
-        System.out.println("  trySend -> select receive case: value=" + r1.getValue()
-                + " ok=" + r1.isOk() + " index=" + r1.getIndex());
+        System.out.println("  trySend 触发 select 的 receive case：value=" + r1.getValue()
+                + "，ok=" + r1.isOk() + "，index=" + r1.getIndex());
         check(r1.isOk() && "from-trySend".equals(r1.getValue()),
                 "trySend 直传给 select 的 receive case，select 被唤醒");
 
@@ -183,8 +183,8 @@ public class SemanticsDemo {
         receiver.start();
         SelectResult<Object> r2 = Select.select(SelectCase.send(ch2, "to-tryReceive"));
         receiver.join();
-        System.out.println("  tryReceive -> select send case: ok=" + r2.isOk()
-                + " index=" + r2.getIndex());
+        System.out.println("  tryReceive 触发 select 的 send case：ok=" + r2.isOk()
+                + "，index=" + r2.getIndex());
         check(r2.isOk(), "tryReceive 消费 select 的 send waiter，select 被唤醒");
         System.out.println();
     }

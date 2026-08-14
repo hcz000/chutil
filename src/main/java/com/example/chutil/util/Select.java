@@ -12,10 +12,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * 关键设计：<b>waiter 模式</b>
  * <ul>
  *   <li><b>零线程</b>：不启任何线程；通过 channel 的预注册 Waiter + 事件订阅 + latch.await 实现等待</li>
- *   <li><b>防幽灵写入</b>：select 只"预占"位置，真正的 send/receive 由对端完成
+ *   <li><b>防幽灵写入</b>：send case 先确认 select 获胜，再提交操作
  *       <ul>
- *         <li>send case：把 (value) 排队到 channel.sendWaiters，<b>不直接放入 buffer</b>；
- *             只有被 receiver 真正取走才算完成。如果 select 没 pick 这个 case，waiter 在 cleanup 时被取消</li>
+ *         <li>send case：buffer 有空间时，select 获胜后直接提交；buffer 已满时排队等待 receiver；
+ *             未选中的 waiter 在 cleanup 时被取消</li>
  *         <li>receive case：把 waiter 排队到 channel.recvWaiters，sender 来时直接交付给这个 waiter
  *             （不经过 buffer）</li>
  *       </ul>
@@ -32,7 +32,7 @@ public final class Select {
 
     public static SelectResult<Object> select(SelectCase<?>... cases) throws InterruptedException {
         if (cases == null || cases.length == 0) {
-            throw new IllegalArgumentException("No cases provided");
+            throw new IllegalArgumentException("至少需要提供一个 case");
         }
 
         int n = cases.length;
@@ -59,22 +59,31 @@ public final class Select {
                 boolean isSend = c.isSend();
                 Entry e = new Entry(c, w, isSend);
                 entries.add(e);
+                final int idx = i;
+                w.selectActive = () -> winner.get() < 0;
+                w.selectClaim = () -> winner.compareAndSet(-1, idx);
+                w.selectCommit = () -> {
+                    if (winner.get() == idx) {
+                        fillResult(e, resultValue, resultOk);
+                        latch.countDown();
+                    }
+                };
 
                 // 1. 先订阅 CHANGED，再注册 Waiter。
                 //    若顺序颠倒，注册与订阅之间对端交付的事件会被漏掉 → select 永久阻塞。
                 //    先订阅后注册可保证：注册之后的任何交付都会触发 CHANGED，
                 //    而注册时同步就绪（含已 close/已 deliver/buffer 已有值）的情况由步骤 3 兜底。
-                final int idx = i;
                 final Channel.Waiter<Object> myWaiter = w;
-                final Entry myEntry = e;
                 e.subscription = c.getChannel().on(Channel.Event.CHANGED, () -> {
-                    if (myWaiter.ready && winner.compareAndSet(-1, idx)) {
-                        fillResult(myEntry, resultValue, resultOk);
-                        latch.countDown();
+                    if (myWaiter.ready && myWaiter.tryClaim()) {
+                        myWaiter.finishSelection();
                     }
                 });
 
                 // 2. 在 channel 上预注册一个 Waiter
+                if (winner.get() >= 0) {
+                    break;
+                }
                 if (isSend) {
                     w.value = c.getValue();
                     rawCh.registerSender(w);
@@ -84,9 +93,8 @@ public final class Select {
 
                 // 3. 注册时如果立即就绪，立刻结算
                 if (w.ready) {
-                    if (winner.compareAndSet(-1, i)) {
-                        fillResult(e, resultValue, resultOk);
-                        latch.countDown();
+                    if (winner.get() < 0 && w.tryClaim()) {
+                        w.finishSelection();
                     }
                     break;
                 }

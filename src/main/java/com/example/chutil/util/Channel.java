@@ -2,12 +2,11 @@ package com.example.chutil.util;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Go 风格的并发通道。
@@ -48,14 +47,23 @@ public class Channel<T> {
 
     private final ReentrantLock lock = new ReentrantLock();
 
+    // select 的 claim 必须串行化，避免两个 channel 操作分别 claim 对端 waiter 时互相穿插。
+    private static final Object SELECT_CLAIM_LOCK = new Object();
+
     // 无缓冲 / 缓冲已满时，send/receive 各自 park 在自己的 Waiter 上等待对方
     private final Deque<Waiter<T>> sendWaiters = new ArrayDeque<>();
     private final Deque<Waiter<T>> recvWaiters = new ArrayDeque<>();
 
-    // 事件订阅（供 Select 等多路复用使用，无需启线程）
-    // CHANGED 在 send/receive/close 完成时触发，CLOSED 在 close 时触发
-    private final List<Runnable> changedListeners = new CopyOnWriteArrayList<>();
-    private final List<Runnable> closedListeners = new CopyOnWriteArrayList<>();
+    // 轻量级事件订阅：volatile 数组 + 专用锁，避免 CopyOnWriteArrayList 的迭代器分配开销
+    private volatile Runnable[] changedListeners = EMPTY_LISTENERS;
+    private volatile Runnable[] closedListeners = EMPTY_LISTENERS;
+    private final Object listenerLock = new Object();
+    private static final Runnable[] EMPTY_LISTENERS = new Runnable[0];
+
+    // Waiter 对象池化：减少高频 send/receive 的 GC 压力（仿 Go 的 sudog pool）
+    private static final int WAITER_POOL_CAPACITY = 16;
+    private static final ThreadLocal<ArrayDeque<Waiter<?>>> WAITER_POOL =
+            ThreadLocal.withInitial(ArrayDeque::new);
 
     public Channel() {
         this(0);
@@ -63,7 +71,7 @@ public class Channel<T> {
 
     public Channel(int capacity) {
         if (capacity < 0) {
-            throw new IllegalArgumentException("capacity must be >= 0");
+            throw new IllegalArgumentException("capacity 必须大于等于 0");
         }
         this.capacity = capacity;
         this.buffer = new ArrayDeque<>();
@@ -106,36 +114,57 @@ public class Channel<T> {
             return;
         }
         Waiter<T> myWaiter = null;
+        boolean changed = false;
         lock.lockInterruptibly();
         try {
             // 关闭检查
             if (closed) {
-                throw new IllegalStateException("send on closed channel");
+                throw new IllegalStateException("不能向已关闭的 channel 发送数据");
             }
             // 1. 直传：poll 第一个 recv waiter
-            if (!recvWaiters.isEmpty()) {
-                Waiter<T> rw = recvWaiters.pollFirst();
+            while (!recvWaiters.isEmpty()) {
+                Waiter<T> rw = recvWaiters.peekFirst();
+                if (!rw.tryClaim()) {
+                    recvWaiters.pollFirst();
+                    rw.cancel();
+                    continue;
+                }
+                recvWaiters.pollFirst();
                 rw.deliver(value);
+                rw.finishSelection();
+                changed = true;
                 return;
             }
             // 2. 有缓冲且有空间：放入 buffer
             if (capacity > 0 && buffer.size() < capacity) {
                 buffer.offerLast(value);
+                changed = true;
                 return;
             }
             // 3. 无缓冲无 receiver / 缓冲已满：park 在自己的 Waiter 上
-            myWaiter = new Waiter<>();
+            myWaiter = borrowWaiter();
             myWaiter.value = value;
             sendWaiters.offerLast(myWaiter);
+            changed = true;
         } finally {
-            fireListeners(changedListeners);
-            lock.unlock();
+            unlockAndFireChanged(changed);
         }
         if (myWaiter != null) {
-            myWaiter.park();
-            // 只有 close() 会 cancel send waiter；被取消说明 channel 已关闭，本次 send 失败
-            if (myWaiter.cancelled) {
-                throw new IllegalStateException("send on closed channel");
+            try {
+                try {
+                    myWaiter.park();
+                } catch (InterruptedException e) {
+                    // 抛出中断异常前，移除尚未提交的发送操作。
+                    if (cancelRegistration(myWaiter, true)) {
+                        throw e;
+                    }
+                }
+                // 只有 close() 会 cancel send waiter；被取消说明 channel 已关闭，本次 send 失败
+                if (myWaiter.cancelled) {
+                    throw new IllegalStateException("不能向已关闭的 channel 发送数据");
+                }
+            } finally {
+                poolWaiter(myWaiter);
             }
         }
     }
@@ -151,6 +180,7 @@ public class Channel<T> {
             return new ReceiveResult<>(null, false);
         }
         Waiter<T> myWaiter = null;
+        boolean changed = false;
         lock.lockInterruptibly();
         try {
             if (closed && buffer.isEmpty()) {
@@ -162,62 +192,89 @@ public class Channel<T> {
                 // 腾出槽位后把阻塞 sender 的值搬进 buffer，让其完成
                 // （否则 sender 会永久阻塞——这正是原设计必须"sendWaiters 优先"的原因）
                 moveOneSenderIntoBuffer();
+                changed = true;
                 return new ReceiveResult<>(value, true);
             }
             // 2. buffer 空：直传 poll 第一个 send waiter
-            if (!sendWaiters.isEmpty()) {
-                Waiter<T> sw = sendWaiters.pollFirst();
+            while (!sendWaiters.isEmpty()) {
+                Waiter<T> sw = sendWaiters.peekFirst();
+                if (!sw.tryClaim()) {
+                    sendWaiters.pollFirst();
+                    sw.cancel();
+                    continue;
+                }
+                sendWaiters.pollFirst();
                 T value = sw.value;
                 sw.unpark();
+                sw.finishSelection();
+                changed = true;
                 return new ReceiveResult<>(value, true);
             }
             // 3. park
-            myWaiter = new Waiter<>();
+            myWaiter = borrowWaiter();
             recvWaiters.offerLast(myWaiter);
+            changed = true;
         } finally {
-            fireListeners(changedListeners);
-            lock.unlock();
+            unlockAndFireChanged(changed);
         }
         // 能走到这里说明 myWaiter 一定已赋值（try 块内非 return 路径都会赋值）
-        myWaiter.park();
-        if (myWaiter.value == null) {
-            // 被 close 唤醒：先排空 buffer，再返回 (null, false)
-            lock.lock();
+        try {
             try {
-                if (!buffer.isEmpty()) {
-                    T value = buffer.pollFirst();
-                    return new ReceiveResult<>(value, true);
+                myWaiter.park();
+            } catch (InterruptedException e) {
+                // 抛出中断异常前，移除尚未提交的接收操作。
+                if (cancelRegistration(myWaiter, false)) {
+                    throw e;
                 }
-            } finally {
-                lock.unlock();
             }
-            // buffer 已空，channel 已关闭
-            return new ReceiveResult<>(null, false);
+            if (myWaiter.value == null) {
+                // 被 close 唤醒：先排空 buffer，再返回 (null, false)
+                lock.lock();
+                try {
+                    if (!buffer.isEmpty()) {
+                        T value = buffer.pollFirst();
+                        return new ReceiveResult<>(value, true);
+                    }
+                } finally {
+                    lock.unlock();
+                }
+                // buffer 已空，channel 已关闭
+                return new ReceiveResult<>(null, false);
+            }
+            return new ReceiveResult<>(myWaiter.value, true);
+        } finally {
+            poolWaiter(myWaiter);
         }
-        return new ReceiveResult<>(myWaiter.value, true);
     }
 
     public boolean trySend(T value) {
         if (nil) return false;
         Objects.requireNonNull(value, "value");
+        boolean changed = false;
         lock.lock();
         try {
             if (closed) return false;
-            if (!recvWaiters.isEmpty()) {
-                Waiter<T> rw = recvWaiters.pollFirst();
+            while (!recvWaiters.isEmpty()) {
+                Waiter<T> rw = recvWaiters.peekFirst();
+                if (!rw.tryClaim()) {
+                    recvWaiters.pollFirst();
+                    rw.cancel();
+                    continue;
+                }
+                recvWaiters.pollFirst();
                 rw.deliver(value);
-                // 直传给 waiter（如 Select 预注册的接收者）是 select 必须感知的状态变化
-                fireListeners(changedListeners);
+                rw.finishSelection();
+                changed = true;
                 return true;
             }
             if (capacity > 0 && buffer.size() < capacity) {
                 buffer.offerLast(value);
+                changed = true;
                 return true;
             }
             return false;
         } finally {
-            // 只操作 buffer / 失败时不 fire CHANGED，避免 listener 里调用 try 操作时递归触发自己
-            lock.unlock();
+            unlockAndFireChanged(changed);
         }
     }
 
@@ -228,36 +285,41 @@ public class Channel<T> {
 
     public ReceiveResult<T> tryReceiveOrClosed() {
         if (nil) return new ReceiveResult<>(null, false);
+        boolean changed = false;
         lock.lock();
         try {
             // buffer 优先（Go FIFO）；腾出槽位后把阻塞 sender 的值搬进 buffer
             if (!buffer.isEmpty()) {
                 T value = buffer.pollFirst();
-                boolean moved = moveOneSenderIntoBuffer();
-                if (moved) {
-                    // 完成了一个 send waiter（如 Select 预注册的发送者），select 需要感知
-                    fireListeners(changedListeners);
-                }
+                moveOneSenderIntoBuffer();
+                changed = true;
                 return new ReceiveResult<>(value, true);
             }
-            if (!sendWaiters.isEmpty()) {
-                Waiter<T> sw = sendWaiters.pollFirst();
+            while (!sendWaiters.isEmpty()) {
+                Waiter<T> sw = sendWaiters.peekFirst();
+                if (!sw.tryClaim()) {
+                    sendWaiters.pollFirst();
+                    sw.cancel();
+                    continue;
+                }
+                sendWaiters.pollFirst();
                 sw.unpark();
-                // 消费了 send waiter（如 Select 预注册的发送者），select 需要感知
-                fireListeners(changedListeners);
+                sw.finishSelection();
+                changed = true;
                 return new ReceiveResult<>(sw.value, true);
             }
             return new ReceiveResult<>(null, false);
         } finally {
-            // 只操作 buffer / 失败时不 fire CHANGED，避免 listener 里调用 try 操作时递归触发自己
-            lock.unlock();
+            unlockAndFireChanged(changed);
         }
     }
 
     public void close() {
         if (nil) {
-            throw new UnsupportedOperationException("close on nil channel");
+            throw new UnsupportedOperationException("不能关闭 nil channel");
         }
+        Runnable[] closedToFire = EMPTY_LISTENERS;
+        Runnable[] changedToFire = EMPTY_LISTENERS;
         lock.lock();
         try {
             if (closed) {
@@ -269,12 +331,14 @@ public class Channel<T> {
             for (Waiter<T> rw : recvWaiters) rw.cancel();
             sendWaiters.clear();
             recvWaiters.clear();
+            closedToFire = closedListeners;
+            changedToFire = changedListeners;
         } finally {
-            fireListeners(closedListeners);
-            // close 也是一种 state change，也触发 CHANGED（供 Select 等使用）
-            fireListeners(changedListeners);
             lock.unlock();
         }
+        fireListeners(closedToFire);
+        // close 也是一种 state change，也触发 CHANGED（供 Select 等使用）
+        fireListeners(changedToFire);
     }
 
     public boolean isClosed() {
@@ -365,35 +429,61 @@ public class Channel<T> {
             // 不标记 ready/cancelled，让它一直"未就绪"
             return false;
         }
+        Runnable[] changedToFire = EMPTY_LISTENERS;
         lock.lock();
         try {
             if (closed && buffer.isEmpty()) {
+                if (!external.tryClaim()) {
+                    return false;
+                }
                 external.cancelled = true;
                 external.ready = true;
+                external.finishSelection();
                 return true;
             }
             // 立即可消费：先取 buffer（Go FIFO），腾出槽位后处理阻塞 sender
             if (!buffer.isEmpty()) {
+                if (!external.tryClaim()) {
+                    return false;
+                }
                 external.value = buffer.pollFirst();
                 external.ready = true;
+                external.finishSelection();
+                changedToFire = changedListeners;
                 if (moveOneSenderIntoBuffer()) {
                     // 完成了一个 send waiter，select 需要感知（它可能在另一个 select 手里）
-                    fireListeners(changedListeners);
                 }
                 return false;
             }
-            if (!sendWaiters.isEmpty()) {
-                Waiter<T> sw = sendWaiters.pollFirst();
-                external.value = sw.value;
-                external.ready = true;
-                sw.unpark();
-                return false;
+            while (!sendWaiters.isEmpty()) {
+                Waiter<T> candidate = sendWaiters.peekFirst();
+                if (!candidate.isActive()) {
+                    sendWaiters.pollFirst();
+                    candidate.cancel();
+                    continue;
+                }
+                if (claimPair(candidate, external)) {
+                    sendWaiters.pollFirst();
+                    external.value = candidate.value;
+                    external.ready = true;
+                    candidate.unpark();
+                    candidate.finishSelection();
+                    external.finishSelection();
+                    changedToFire = changedListeners;
+                    return false;
+                }
+                if (!external.isActive()) {
+                    return false;
+                }
+                sendWaiters.pollFirst();
+                candidate.cancel();
             }
             // 排队
             recvWaiters.offerLast(external);
             return false;
         } finally {
             lock.unlock();
+            fireListeners(changedToFire);
         }
     }
 
@@ -402,9 +492,8 @@ public class Channel<T> {
      * <p>
      * 用于 {@link Select}：Select 在 channel 上预占一个发送位置。
      * <p>
-     * 关键：<b>即使 buffer 有空间，也先排队到 sendWaiters</b>，不直接放入 buffer。
-     * 这样保证：如果 select 没有 pick 这个 case，value 不会被遗留到 buffer 里（避免 ghost write）。
-     * 真正放入 buffer / 交付给 receiver 的动作，由后续的 receiver 来完成。
+     * buffer 有空间时，send case 会先确认 select 获胜，再提交到 buffer；
+     * buffer 已满时则排队，等 receiver 腾出空间后提交；交付给 receiver 的动作由对端完成。
      *
      * @param external 由 Select 创建并持有的 Waiter，value 字段已设置
      * @return true 表示 channel 已关闭，Waiter 立即被 cancel；false 表示成功注册
@@ -415,27 +504,61 @@ public class Channel<T> {
             return false;
         }
         Objects.requireNonNull(external.value, "value");
+        Runnable[] changedToFire = EMPTY_LISTENERS;
         lock.lock();
         try {
             if (closed) {
+                if (!external.tryClaim()) {
+                    return true;
+                }
                 external.cancelled = true;
                 external.value = null;
                 external.ready = true;
+                external.finishSelection();
                 return true;
             }
             // 立即可发送：直传给 receiver（不经过 buffer）
-            if (!recvWaiters.isEmpty()) {
-                Waiter<T> rw = recvWaiters.pollFirst();
+            while (!recvWaiters.isEmpty()) {
+                Waiter<T> rw = recvWaiters.peekFirst();
+                if (!rw.isActive()) {
+                    recvWaiters.pollFirst();
+                    rw.cancel();
+                    continue;
+                }
+                if (!claimPair(rw, external)) {
+                    if (!external.isActive()) {
+                        return false;
+                    }
+                    recvWaiters.pollFirst();
+                    rw.cancel();
+                    continue;
+                }
+                recvWaiters.pollFirst();
                 rw.deliver(external.value);
                 external.value = null; // 表示已交付
                 external.ready = true;
+                rw.finishSelection();
+                external.finishSelection();
+                changedToFire = changedListeners;
                 return false;
             }
-            // 即使 buffer 有空间，也排队到 sendWaiters（避免 select 未 pick 时产生 ghost write）
+            if (capacity > 0 && buffer.size() < capacity) {
+                if (!external.tryClaim()) {
+                    return false;
+                }
+                buffer.offerLast(external.value);
+                external.value = null;
+                external.ready = true;
+                external.finishSelection();
+                changedToFire = changedListeners;
+                return false;
+            }
+            // 没有可提交的 receiver 且 buffer 已满时排队，等 receiver 真正提交该 send。
             sendWaiters.offerLast(external);
             return false;
         } finally {
             lock.unlock();
+            fireListeners(changedToFire);
         }
     }
 
@@ -462,6 +585,22 @@ public class Channel<T> {
     }
 
     /**
+     * 在同一个临界区内 claim 两个 select waiter。
+     * 先 claim 队列中的对端，失败时不会提前占用当前 waiter。
+     */
+    private static boolean claimPair(Waiter<?> peer, Waiter<?> current) {
+        synchronized (SELECT_CLAIM_LOCK) {
+            if (!peer.isActive() || !current.isActive()) {
+                return false;
+            }
+            if (!peer.tryClaimUnlocked()) {
+                return false;
+            }
+            return current.tryClaimUnlocked();
+        }
+    }
+
+    /**
      * 缓冲区刚腾出槽位时，把队首阻塞的 send waiter 的值搬进 buffer，并令其 send 完成。
      * <p>
      * 支撑 Go 式"buffer 优先"接收：每排空一个槽位就唤醒一个阻塞的 sender 填回，
@@ -477,10 +616,20 @@ public class Channel<T> {
         if (buffer.size() >= capacity) {
             return false;
         }
-        Waiter<T> sw = sendWaiters.pollFirst();
-        buffer.offerLast(sw.value);
-        sw.unpark(); // sender 的 send() 以"值已入 buffer"完成
-        return true;
+        while (!sendWaiters.isEmpty()) {
+            Waiter<T> sw = sendWaiters.peekFirst();
+            if (!sw.tryClaim()) {
+                sendWaiters.pollFirst();
+                sw.cancel();
+                continue;
+            }
+            sendWaiters.pollFirst();
+            buffer.offerLast(sw.value);
+            sw.unpark();
+            sw.finishSelection();
+            return true;
+        }
+        return false;
     }
 
     // ============= 事件订阅 =============
@@ -495,27 +644,57 @@ public class Channel<T> {
      *       因为那是 Select 等预注册方必须感知的状态变化</li>
      *   <li>{@code CLOSED}：channel 被关闭时触发</li>
      * </ul>
-     * listener 在 channel 持锁状态下被调用；listener 应该只做非阻塞操作
-     * （如 {@code trySend} / {@code tryReceiveOrClosed}）。
+     * listener 在 channel 解锁后被调用，可以执行阻塞或跨 channel 操作。
+     * 回调异常会被隔离，不影响 channel 的状态更新。
      */
     public AutoCloseable on(Event event, Runnable listener) {
         Objects.requireNonNull(listener, "listener");
         if (nil) {
             return () -> {};
         }
-        List<Runnable> list = listFor(event);
-        list.add(listener);
-        return () -> list.remove(listener);
+        synchronized (listenerLock) {
+            Runnable[] old = listFor(event);
+            Runnable[] next = new Runnable[old.length + 1];
+            System.arraycopy(old, 0, next, 0, old.length);
+            next[old.length] = listener;
+            setListFor(event, next);
+        }
+        return () -> {
+            synchronized (listenerLock) {
+                Runnable[] old = listFor(event);
+                int idx = java.util.Arrays.asList(old).indexOf(listener);
+                if (idx < 0) return;
+                Runnable[] next = new Runnable[old.length - 1];
+                System.arraycopy(old, 0, next, 0, idx);
+                System.arraycopy(old, idx + 1, next, idx, old.length - idx - 1);
+                setListFor(event, next);
+            }
+        };
     }
 
-    private List<Runnable> listFor(Event event) {
+    private Runnable[] listFor(Event event) {
         return switch (event) {
             case CHANGED -> changedListeners;
             case CLOSED -> closedListeners;
         };
     }
 
-    private static void fireListeners(List<Runnable> listeners) {
+    private void setListFor(Event event, Runnable[] arr) {
+        switch (event) {
+            case CHANGED -> changedListeners = arr;
+            case CLOSED -> closedListeners = arr;
+        }
+    }
+
+    private void unlockAndFireChanged(boolean changed) {
+        Runnable[] listeners = changed ? changedListeners : EMPTY_LISTENERS;
+        lock.unlock();
+        if (changed) {
+            fireListeners(listeners);
+        }
+    }
+
+    private static void fireListeners(Runnable[] listeners) {
         for (Runnable r : listeners) {
             try {
                 r.run();
@@ -544,6 +723,53 @@ public class Channel<T> {
         }
     }
 
+    // ============= Waiter 对象池 =============
+
+    /**
+     * 从线程本地池中借出一个 Waiter，重置其状态后复用。
+     * 锁获取保证与上一次使用者的 happens-before 关系。
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> Waiter<T> borrowWaiter() {
+        ArrayDeque<Waiter<?>> pool = WAITER_POOL.get();
+        Waiter<T> w = (Waiter<T>) pool.pollFirst();
+        if (w == null) {
+            return new Waiter<>();
+        }
+        w.lock.lock();
+        try {
+            w.value = null;
+            w.ready = false;
+            w.cancelled = false;
+        } finally {
+            w.lock.unlock();
+        }
+        return w;
+    }
+
+    /**
+     * 将 Waiter 归还到线程本地池。池满时直接丢弃。
+     */
+    private static void poolWaiter(Waiter<?> waiter) {
+        if (waiter == null) return;
+        waiter.lock.lock();
+        try {
+            // Waiter 可能保存过业务 payload，归还前必须断开引用。
+            waiter.value = null;
+            waiter.selectActive = null;
+            waiter.selectClaim = null;
+            waiter.selectCommit = null;
+            waiter.ready = false;
+            waiter.cancelled = false;
+        } finally {
+            waiter.lock.unlock();
+        }
+        ArrayDeque<Waiter<?>> pool = WAITER_POOL.get();
+        if (pool.size() < WAITER_POOL_CAPACITY) {
+            pool.offerFirst(waiter);
+        }
+    }
+
     /**
      * 内部 Waiter：用于无缓冲 / 缓冲已满时的直传握手，以及 Select 的预注册。
      * <p>
@@ -553,7 +779,10 @@ public class Channel<T> {
      * 包级私有，供 {@link Select} 持有。
      */
     static final class Waiter<T> {
-        T value;
+        volatile T value;
+        volatile BooleanSupplier selectActive;
+        volatile BooleanSupplier selectClaim;
+        volatile Runnable selectCommit;
         // ready/cancelled 会被持有方（Select 等）无锁读取，必须 volatile
         volatile boolean ready;
         volatile boolean cancelled;
@@ -592,6 +821,29 @@ public class Channel<T> {
                 cond.signal();
             } finally {
                 lock.unlock();
+            }
+        }
+
+        boolean tryClaim() {
+            synchronized (SELECT_CLAIM_LOCK) {
+                return tryClaimUnlocked();
+            }
+        }
+
+        private boolean tryClaimUnlocked() {
+            BooleanSupplier claim = selectClaim;
+            return claim == null || claim.getAsBoolean();
+        }
+
+        boolean isActive() {
+            BooleanSupplier active = selectActive;
+            return active == null || active.getAsBoolean();
+        }
+
+        void finishSelection() {
+            Runnable commit = selectCommit;
+            if (commit != null) {
+                commit.run();
             }
         }
 

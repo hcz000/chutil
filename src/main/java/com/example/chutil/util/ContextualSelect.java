@@ -34,10 +34,10 @@ public final class ContextualSelect {
             Select.SelectCase<?>... cases) throws InterruptedException {
 
         if (ctx == null) {
-            throw new IllegalArgumentException("ctx must not be null");
+            throw new IllegalArgumentException("ctx 不能为 null");
         }
         if (cases == null || cases.length == 0) {
-            throw new IllegalArgumentException("No cases provided");
+            throw new IllegalArgumentException("至少需要提供一个 case");
         }
 
         // ctx.Done case 的 index
@@ -47,6 +47,7 @@ public final class ContextualSelect {
         AtomicReference<Object> resultValue = new AtomicReference<>();
         AtomicReference<Boolean> resultOk = new AtomicReference<>(false);
         CountDownLatch latch = new CountDownLatch(1);
+        int defaultIndex = -1;
 
         // 用于清理
         List<AutoCloseable> subscriptions = new ArrayList<>();
@@ -55,12 +56,19 @@ public final class ContextualSelect {
         try {
             // 注册原 cases
             for (int i = 0; i < cases.length; i++) {
+                if (cases[i].isDefault()) {
+                    defaultIndex = i;
+                }
                 registerCase(cases[i], i, winner, resultValue, resultOk,
                         latch, subscriptions, registeredWaiters);
             }
             // 注册 ctx.Done() case
             registerCtxDoneCase(ctx, ctxCaseIndex, winner, resultValue, resultOk,
                     latch, subscriptions, registeredWaiters);
+
+            if (winner.get() < 0 && defaultIndex >= 0) {
+                return new Select.SelectResult<>(defaultIndex, null, false);
+            }
 
             // 等待任意 case 触发
             latch.await();

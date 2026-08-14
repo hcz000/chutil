@@ -47,10 +47,10 @@ public final class SendOnlyChannel<T> {
 
     // 禁止 receive：调用时直接抛异常
     public T tryReceiveOp() {
-        throw new UnsupportedOperationException("send-only channel cannot receive");
+        throw new UnsupportedOperationException("只发送 channel 不能执行接收操作");
     }
 
     public Channel.ReceiveResult<T> tryReceiveOrClosedOp() {
-        throw new UnsupportedOperationException("send-only channel cannot receive");
+        throw new UnsupportedOperationException("只发送 channel 不能执行接收操作");
     }
 }

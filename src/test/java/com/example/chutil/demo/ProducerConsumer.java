@@ -8,14 +8,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 多生产者 / 多消费者 demo。
+ * 多生产者 / 多消费者示例。
  * <p>
  * 演示：
  * <ul>
  *   <li>多个并发生产者向同一 channel 写入（验证 send 的线程安全）</li>
  *   <li>多个并发消费者从同一 channel 读取（验证 receive 的线程安全）</li>
  *   <li>通过 close 广播"生产结束"信号；消费者读到 null 时有序退出</li>
- *   <li>对每个元素的 produce / consume 事件做全局计数并校验一致性</li>
+ *   <li>对每个元素的生产 / 消费事件做全局计数并校验一致性</li>
  * </ul>
  * <p>
  * 用法：{@code java ProducerConsumer [producers] [consumers] [itemsPerProducer] [bufferCapacity]}
@@ -53,7 +53,7 @@ public class ProducerConsumer {
                     while (true) {
                         Item item = ch.receive();
                         if (item == null) {
-                            System.out.printf("[C%d] exit, consumed=%d%n", consumerId, localCount);
+                            System.out.printf("[消费者%d] 退出，已消费=%d%n", consumerId, localCount);
                             return;
                         }
                         consumedCount.incrementAndGet();
@@ -90,7 +90,7 @@ public class ProducerConsumer {
         // 等所有生产者完成
         producerPool.shutdown();
         if (!producerPool.awaitTermination(1, TimeUnit.MINUTES)) {
-            System.err.println("Producer pool timeout!");
+            System.err.println("生产者线程池等待超时！");
         }
 
         // 生产结束，关闭 channel
@@ -99,19 +99,19 @@ public class ProducerConsumer {
         // 等所有消费者处理完 buffer 中残留数据后退出
         consumerPool.shutdown();
         if (!consumerPool.awaitTermination(1, TimeUnit.MINUTES)) {
-            System.err.println("Consumer pool timeout!");
+            System.err.println("消费者线程池等待超时！");
         }
 
         long elapsedMs = (System.nanoTime() - start) / 1_000_000;
 
         System.out.println();
-        System.out.println("=== Result ===");
-        System.out.printf("Producers=%d, Consumers=%d, Items/Producer=%d, Buffer=%d%n",
+        System.out.println("=== 结果 ===");
+        System.out.printf("生产者=%d，消费者=%d，每个生产者的任务数=%d，缓冲容量=%d%n",
                 producerCount, consumerCount, itemsPerProducer, bufferCapacity);
-        System.out.printf("Produced:  count=%d  sum=%d%n", producedCount.get(), sumProduced.get());
-        System.out.printf("Consumed:  count=%d  sum=%d%n", consumedCount.get(), sumConsumed.get());
-        System.out.printf("Expected:  count=%d  sum=%d%n", totalItems, expectedSum);
-        System.out.printf("Elapsed:   %d ms%n", elapsedMs);
+        System.out.printf("生产总数：数量=%d，合计=%d%n", producedCount.get(), sumProduced.get());
+        System.out.printf("消费总数：数量=%d，合计=%d%n", consumedCount.get(), sumConsumed.get());
+        System.out.printf("预期结果：数量=%d，合计=%d%n", totalItems, expectedSum);
+        System.out.printf("耗时：%d 毫秒%n", elapsedMs);
 
         boolean countOk = producedCount.get() == totalItems
                 && consumedCount.get() == totalItems;
@@ -120,9 +120,9 @@ public class ProducerConsumer {
                 && sumProduced.get() == sumConsumed.get();
 
         if (countOk && sumOk) {
-            System.out.println("PASS ✓  计数与求和一致");
+            System.out.println("通过 ✓  计数与求和一致");
         } else {
-            System.out.println("FAIL ✗  数据不一致（countOk=" + countOk + ", sumOk=" + sumOk + "）");
+            System.out.println("失败 ✗  数据不一致（数量正确=" + countOk + "，合计正确=" + sumOk + "）");
             System.exit(1);
         }
     }

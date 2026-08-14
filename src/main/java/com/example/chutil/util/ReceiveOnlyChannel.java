@@ -65,10 +65,10 @@ public final class ReceiveOnlyChannel<T> {
 
     // 禁止 send：调用时直接抛异常
     public void sendOp(T value) {
-        throw new UnsupportedOperationException("receive-only channel cannot send");
+        throw new UnsupportedOperationException("只接收 channel 不能执行发送操作");
     }
 
     public boolean trySendOp(T value) {
-        throw new UnsupportedOperationException("receive-only channel cannot send");
+        throw new UnsupportedOperationException("只接收 channel 不能执行发送操作");
     }
 }

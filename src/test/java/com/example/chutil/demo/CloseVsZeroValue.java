@@ -23,10 +23,10 @@ public class CloseVsZeroValue {
         while (true) {
             Integer v = ch.receive();
             if (v == null) {
-                System.out.println("receive() -> null（无法区分'零值'与'关闭'）");
+                System.out.println("receive() 返回 null（无法区分‘零值’与‘关闭’）");
                 break;
             }
-            System.out.println("receive() -> " + v);
+            System.out.println("receive() 返回：" + v);
         }
 
         // 重新构造同样场景
@@ -41,10 +41,10 @@ public class CloseVsZeroValue {
         while (true) {
             ReceiveResult<Integer> r = ch2.receiveOrClosed();
             if (!r.ok()) {
-                System.out.println("receiveOrClosed() -> " + r + "  (确认是关闭)");
+                System.out.println("receiveOrClosed() 返回：" + r + "（确认是关闭）");
                 break;
             }
-            System.out.println("receiveOrClosed() -> (" + r.value() + ", ok=true)");
+            System.out.println("receiveOrClosed() 返回：（" + r.value() + "，ok=true）");
         }
 
         // 非阻塞场景：tryReceiveOrClosed
@@ -52,12 +52,12 @@ public class CloseVsZeroValue {
         System.out.println();
         System.out.println("=== tryReceiveOrClosed 非阻塞场景 ===");
         ReceiveResult<Integer> r1 = ch3.tryReceiveOrClosed();
-        System.out.println("空 buffer receive: " + r1 + "  (ok=false)"); // (null, ok=false)
+        System.out.println("空缓冲区 receive：" + r1 + "（ok=false）"); // (null, ok=false)
         ch3.send(0);
         ReceiveResult<Integer> r2 = ch3.tryReceiveOrClosed();
-        System.out.println("取出 0 之后:       " + r2 + "  (ok=true)");  // (0, ok=true)
+        System.out.println("取出 0 之后：       " + r2 + "（ok=true）");  // (0, ok=true)
         ch3.close();
         ReceiveResult<Integer> r3 = ch3.tryReceiveOrClosed();
-        System.out.println("关闭后空 buffer:   " + r3 + "  (ok=false)"); // (null, ok=false)
+        System.out.println("关闭后空缓冲区：   " + r3 + "（ok=false）"); // (null, ok=false)
     }
 }

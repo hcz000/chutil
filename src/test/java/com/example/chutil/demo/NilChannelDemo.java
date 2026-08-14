@@ -30,20 +30,20 @@ public class NilChannelDemo {
         // close nil channel 抛异常（仿 Go 的 panic）
         try {
             nil.close();
-            System.out.println("nil.close() 没抛异常？意外！");
+            System.out.println("nil.close() 没有抛异常？意外！");
         } catch (UnsupportedOperationException e) {
-            System.out.println("nil.close() -> UnsupportedOperationException: " + e.getMessage());
+            System.out.println("nil.close() 抛出 UnsupportedOperationException：" + e.getMessage());
         }
         System.out.println();
 
         // send / receive 阻塞演示：用另一个线程尝试 send，main 等待 200ms 后中断
         Thread sender = new Thread(() -> {
             try {
-                System.out.println("[sender] start nil.send()...");
+                System.out.println("[发送线程] 开始 nil.send()……");
                 nil.send("永远发不出去");
-                System.out.println("[sender] 居然成功了？");
+                System.out.println("[发送线程] 居然成功了？");
             } catch (InterruptedException e) {
-                System.out.println("[sender] 被中断（说明 send 确实阻塞了）");
+                System.out.println("[发送线程] 被中断（说明 send 确实阻塞了）");
             }
         });
         sender.start();
@@ -54,11 +54,11 @@ public class NilChannelDemo {
         // 进一步验证：用 timeout 测试 receive 也阻塞
         Thread receiver = new Thread(() -> {
             try {
-                System.out.println("[receiver] start nil.receive()...");
+                System.out.println("[接收线程] 开始 nil.receive()……");
                 String v = nil.receive();
-                System.out.println("[receiver] 收到: " + v);
+                System.out.println("[接收线程] 收到：" + v);
             } catch (InterruptedException e) {
-                System.out.println("[receiver] 被中断（说明 receive 也确实阻塞了）");
+                System.out.println("[接收线程] 被中断（说明 receive 也确实阻塞了）");
             }
         });
         receiver.start();
@@ -67,6 +67,6 @@ public class NilChannelDemo {
         receiver.join();
 
         System.out.println();
-        System.out.println("PASS ✓  nil channel 行为对齐 Go");
+        System.out.println("全部通过 ✓  nil channel 行为与 Go 对齐");
     }
 }

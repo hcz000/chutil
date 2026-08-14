@@ -28,7 +28,7 @@ public class OneWayChannelAndForEachDemo {
 
     public static void main(String[] args) throws Exception {
         // -------- 用例 1：单向 channel — send-only 视图 --------
-        System.out.println("=== 用例 1: send-only 视图 ===");
+        System.out.println("=== 用例 1：只发送视图 ===");
         Channel<Integer> ch1 = new Channel<>(0);
         SendOnlyChannel<Integer> sendOnly = ch1.sendOnly();
 
@@ -36,7 +36,7 @@ public class OneWayChannelAndForEachDemo {
         Thread consumer = new Thread(() -> {
             try {
                 for (int i = 0; i < 3; i++) {
-                    System.out.println("consumer received: " + ch1.receive());
+                    System.out.println("消费者收到：" + ch1.receive());
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -53,14 +53,14 @@ public class OneWayChannelAndForEachDemo {
         // send-only 不能 receive
         try {
             sendOnly.tryReceiveOp();
-            System.out.println("unexpected: send-only allowed receive!");
+            System.out.println("意外：只发送 channel 居然允许接收！");
         } catch (UnsupportedOperationException e) {
-            System.out.println("send-only 拒绝 receive: " + e.getMessage());
+            System.out.println("只发送 channel 拒绝 receive：" + e.getMessage());
         }
         System.out.println();
 
         // -------- 用例 2：单向 channel — receive-only 视图 --------
-        System.out.println("=== 用例 2: receive-only 视图 ===");
+        System.out.println("=== 用例 2：只接收视图 ===");
         Channel<String> ch2 = new Channel<>(2);
         ReceiveOnlyChannel<String> recvOnly = ch2.receiveOnly();
 
@@ -84,19 +84,19 @@ public class OneWayChannelAndForEachDemo {
             received.add(v);
         }
         producer.join();
-        System.out.println("received = " + received);
+        System.out.println("收到的值 = " + received);
 
         // receive-only 不能 send
         try {
             recvOnly.sendOp("nope");
-            System.out.println("unexpected: receive-only allowed send!");
+            System.out.println("意外：只接收 channel 居然允许发送！");
         } catch (UnsupportedOperationException e) {
-            System.out.println("receive-only 拒绝 send: " + e.getMessage());
+            System.out.println("只接收 channel 拒绝 send：" + e.getMessage());
         }
         System.out.println();
 
         // -------- 用例 3：forEach 消费（仿 Go 的 for v := range ch）--------
-        System.out.println("=== 用例 3: forEach 消费直到 close ===");
+        System.out.println("=== 用例 3：forEach 消费直到 close ===");
         Channel<String> ch3 = new Channel<>(4);
         new Thread(() -> {
             try {
@@ -117,12 +117,12 @@ public class OneWayChannelAndForEachDemo {
             sb.append(v).append(",");
             return true; // 继续
         });
-        System.out.println("consumed count = " + count.get() + ", values = " + sb);
-        System.out.println("expected: count=5, values=a,b,c,d,e,");
+        System.out.println("消费数量 = " + count.get() + "，值 = " + sb);
+        System.out.println("预期：数量=5，值=a,b,c,d,e,");
         System.out.println();
 
         // -------- 用例 4：forEach 提前终止 --------
-        System.out.println("=== 用例 4: forEach 返回 false 提前终止 ===");
+        System.out.println("=== 用例 4：forEach 返回 false 后提前终止 ===");
         Channel<Integer> ch4 = new Channel<>(0);
         Thread producer4 = new Thread(() -> {
             try {
@@ -146,12 +146,12 @@ public class OneWayChannelAndForEachDemo {
         producer4.interrupt();
         ch4.close();
         try { producer4.join(1000); } catch (InterruptedException ignored) {}
-        System.out.println("consumed (stop at >=3) = " + consumed.get());
-        System.out.println("expected: 4 (0,1,2,3)");
+        System.out.println("消费数量（收到 3 后停止）= " + consumed.get());
+        System.out.println("预期：4（0、1、2、3）");
         System.out.println();
 
         // -------- 用例 5：forEach 配合 receive-only --------
-        System.out.println("=== 用例 5: forEach on receive-only 视图 ===");
+        System.out.println("=== 用例 5：forEach 配合只接收视图 ===");
         Channel<Integer> ch5 = new Channel<>(2);
         ReceiveOnlyChannel<Integer> ro = ch5.receiveOnly();
         new Thread(() -> {
@@ -170,34 +170,34 @@ public class OneWayChannelAndForEachDemo {
             seen.add(v);
             return true;
         });
-        System.out.println("seen = " + seen);
+        System.out.println("收到的值 = " + seen);
         System.out.println();
 
         // -------- 用例 6：Deadline() 绝对时间 --------
-        System.out.println("=== 用例 6: ctx.deadline() 绝对时间 ===");
+        System.out.println("=== 用例 6：ctx.deadline() 绝对时间 ===");
         // 无 deadline
         Ctx noDl = Ctx.withCancel(Ctx.BACKGROUND);
         Ctx.Deadline d1 = noDl.deadline();
-        System.out.println("withCancel: " + d1 + " (hasDeadline=" + d1.hasDeadline() + ")");
+        System.out.println("withCancel：" + d1 + "（hasDeadline=" + d1.hasDeadline() + "）");
         // 有 deadline（5 秒后）
         Ctx withDl = Ctx.withTimeout(Ctx.BACKGROUND, Duration.ofSeconds(5));
         Ctx.Deadline d2 = withDl.deadline();
         long now = System.currentTimeMillis();
-        System.out.println("withTimeout(5s):");
-        System.out.println("  now      = " + now);
-        System.out.println("  deadline = " + d2.timeMs() + " (absolute ms)");
-        System.out.println("  diff     = " + (d2.timeMs() - now) + "ms (≈5000)");
-        System.out.println("  hasDeadline = " + d2.hasDeadline());
+        System.out.println("withTimeout（5 秒）：");
+        System.out.println("  当前时间   = " + now);
+        System.out.println("  截止时间   = " + d2.timeMs() + "（绝对毫秒时间戳）");
+        System.out.println("  剩余时间   = " + (d2.timeMs() - now) + "毫秒（约 5000）");
+        System.out.println("  是否有截止时间 = " + d2.hasDeadline());
         // 未来时间 deadline（10 秒后）
         long futureMs = now + 10_000;
         Ctx futureDl = Ctx.withDeadline(Ctx.BACKGROUND, futureMs);
         Ctx.Deadline d3 = futureDl.deadline();
-        System.out.println("withDeadline(+10s): deadline=" + d3.timeMs() +
-                           " diff=" + (d3.timeMs() - now) + "ms (≈10000)");
+        System.out.println("withDeadline（+10 秒）：截止时间=" + d3.timeMs() +
+                           "，剩余=" + (d3.timeMs() - now) + "毫秒（约 10000）");
         System.out.println();
 
         // -------- 用例 7：实际场景 — 超时自动取消（用 Deadline 决策）--------
-        System.out.println("=== 用例 7: 用 Deadline() 做时间预算 ===");
+        System.out.println("=== 用例 7：使用 Deadline() 做时间预算 ===");
         Ctx ctx7 = Ctx.withTimeout(Ctx.BACKGROUND, Duration.ofMillis(300));
         Thread worker = new Thread(() -> {
             try {
@@ -205,10 +205,10 @@ public class OneWayChannelAndForEachDemo {
                 for (int i = 0; i < 10; i++) {
                     Ctx.Deadline d = ctx7.deadline();
                     if (d.hasDeadline() && System.currentTimeMillis() >= d.timeMs()) {
-                        System.out.println("[worker] deadline 到了，停止");
+                        System.out.println("[工作线程] 截止时间到了，停止");
                         return;
                     }
-                    System.out.println("[worker] batch " + i);
+                    System.out.println("[工作线程] 正在处理第 " + i + " 批");
                     Thread.sleep(80);
                 }
             } catch (InterruptedException e) {
@@ -218,10 +218,10 @@ public class OneWayChannelAndForEachDemo {
         worker.start();
         worker.join();
         if (ctx7.isCancelled()) {
-            System.out.println("ctx7 cancelled, cause = " + ctx7.getCancellationCause().getClass().getSimpleName());
+        System.out.println("ctx7 是否取消，原因 = " + ctx7.getCancellationCause().getClass().getSimpleName());
         }
         System.out.println();
 
-        System.out.println("PASS ✓  单向 channel + forEach + Deadline() 全部场景通过");
+        System.out.println("全部通过 ✓  单向 channel、forEach、Deadline() 所有场景均已验证");
     }
 }

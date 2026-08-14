@@ -1,0 +1,8 @@
+chutil
+Copyright 2026 hcz000
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This product is a Java port of Go's channel/context/select concurrency
+primitives. chutil is not affiliated with the Go project.
